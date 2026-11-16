@@ -93,6 +93,22 @@ router.post('/:orderId/release', async (req, res) => {
   }
 })
 
+// POST /api/ems/:orderId/manual { manual: boolean } — отметка «отправлен вручную» (мимо раздела)
+router.post('/:orderId/manual', async (req, res) => {
+  const { url, key } = backend()
+  if (!key) return res.status(500).json({ error: 'ADMIN_IMPORT_KEY not configured' })
+  try {
+    const r = await axios.post(
+      `${url}/admin/pochta/manual`,
+      { orderId: req.params.orderId, manual: req.body?.manual === true },
+      { headers: { 'x-admin-key': key }, timeout: 30_000 },
+    )
+    res.json(r.data)
+  } catch (error: any) {
+    relayError(res, error, 'EMS-отметка вручную')
+  }
+})
+
 // POST /api/ems/manual-order — оплаченный EMS-заказ, пришедший не через мини-апп
 router.post('/manual-order', async (req, res) => {
   const { url, key } = backend()

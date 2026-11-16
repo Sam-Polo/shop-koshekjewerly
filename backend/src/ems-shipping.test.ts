@@ -58,7 +58,7 @@ vi.mock('./alerts.js', () => ({ sendAlert: m.sendAlert }))
 
 import {
   computeEmsStage, parsePochtaState, isIsoDate, moscowToday, shipEmsOrder, finishEmsOrder, prepareEmsOrder,
-  listEmsOrders, _resetEmsCaches, type EmsMessaging, type PochtaState,
+  markEmsManual, listEmsOrders, _resetEmsCaches, type EmsMessaging, type PochtaState,
 } from './ems-shipping.js'
 
 const TODAY = '2026-11-04'
@@ -437,6 +437,47 @@ describe('finishEmsOrder (дооформить: документы и трек �
     expect(res).toMatchObject({ ok: false, error: 'no_batch' })
     expect(m.createBatch).not.toHaveBeenCalled()
     expect(m.createPochtaOrder).not.toHaveBeenCalled()
+  })
+})
+
+// Баланс Почты пополняется три дня — бывает, что посылку несут на стойку вручную, мимо
+// раздела. Заказ, созданный при оплате, при этом остаётся в backlog Почты, и «Назначить
+// дату» на нём создала бы вторую партию и списала бы деньги ещё раз.
+describe('отметка «отправлен вручную»', () => {
+  it('ставится, заказ уходит из работы и больше не оформляется', async () => {
+    const res = await markEmsManual('ORD-1', true)
+    expect(res.ok).toBe(true)
+    const saved = lastSavedState()
+    expect(saved.manualAt).toBeTruthy()
+    expect(saved.orderId).toBe(777)
+    expect(computeEmsStage(saved, null, TODAY)).toBe('manual')
+
+    m.getOrderFromSheet.mockResolvedValue(makeRow({ pochtaState: JSON.stringify(saved) }))
+    expect(await shipEmsOrder('ORD-1', DATE, makeMessaging())).toMatchObject({ ok: false, error: 'manual' })
+    expect(await finishEmsOrder('ORD-1', makeMessaging())).toMatchObject({ ok: false, error: 'manual' })
+    expect(m.createBatch).not.toHaveBeenCalled()
+    expect(m.checkinBatch).not.toHaveBeenCalled()
+    // у Почты ничего не трогаем
+    expect(m.findShipmentByOrderNum).not.toHaveBeenCalled()
+  })
+
+  it('снимается — заказ снова ждёт даты', async () => {
+    m.getOrderFromSheet.mockResolvedValue(makeRow({ pochtaState: JSON.stringify({ orderId: 777, manualAt: 'x' }) }))
+    expect((await markEmsManual('ORD-1', false)).ok).toBe(true)
+    expect(lastSavedState()).toEqual({ orderId: 777 })
+  })
+
+  it('оформленный через раздел заказ отметить нельзя', async () => {
+    m.getOrderFromSheet.mockResolvedValue(makeRow({ pochtaState: JSON.stringify({ orderId: 777, batch: '24', checkinAt: 'x', releasedAt: 'y' }) }))
+    expect(await markEmsManual('ORD-1', true)).toMatchObject({ ok: false, error: 'already_shipped' })
+    expect(m.updatePochtaStateInSheet).not.toHaveBeenCalled()
+  })
+
+  it('не EMS и неоплаченный — отказ', async () => {
+    m.getOrderFromSheet.mockResolvedValueOnce(makeRow({ sheetStatus: 'pending' }))
+    expect(await markEmsManual('ORD-1', true)).toMatchObject({ ok: false, error: 'not_paid' })
+    m.getOrderFromSheet.mockResolvedValueOnce(null)
+    expect(await markEmsManual('ORD-1', true)).toMatchObject({ ok: false, error: 'order_not_found' })
   })
 })
 

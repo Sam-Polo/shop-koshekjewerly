@@ -62,6 +62,12 @@ export interface PochtaState {
   /** последняя ошибка оформления — показывается в админке */
   error?: string
   errorAt?: string
+  /**
+   * когда менеджер отметил «отправлен вручную» (мимо раздела — например, баланс Почты
+   * пополняется три дня, а посылку несут на стойку). Такой заказ раздел больше не оформляет:
+   * «Назначить дату» создала бы вторую партию и списала деньги ещё раз.
+   */
+  manualAt?: string
 }
 
 export function parsePochtaState(raw: string | null | undefined): PochtaState {
@@ -103,6 +109,7 @@ export type EmsStage =
   | 'accepted'        // отделение приняло партию
   | 'in_transit'      // по отправлению есть данные трекинга
   | 'archived'
+  | 'manual'          // отправлен вручную мимо раздела — система его не трогает
 
 /** То, что Почта знает об отправлении прямо сейчас (поиск по номеру заказа). */
 export interface EmsLive {
@@ -119,6 +126,7 @@ export interface EmsLive {
  * enums-base-batch-status: CREATED → FROZEN (идёт приём) → ACCEPTED → SENT → ARCHIVED.
  */
 export function computeEmsStage(state: PochtaState, live: EmsLive | null, today: string): EmsStage {
+  if (state.manualAt) return 'manual'
   const status = live?.batchStatus ?? null
   if (status === 'ARCHIVED') return 'archived'
   if (status === 'SENT') return 'in_transit'
@@ -211,7 +219,7 @@ export async function prepareEmsOrder(order: Order): Promise<void> {
 export type ShipError =
   | 'bad_date' | 'past_date' | 'pochta_env' | 'order_not_found' | 'not_ems' | 'not_paid'
   | 'no_recipient' | 'already_accepted' | 'date_rejected' | 'checkin_failed'
-  | 'no_batch' | 'not_checked_in'
+  | 'no_batch' | 'not_checked_in' | 'manual'
   | 'pochta_failed' | 'state_save_failed'
 
 export type ShipResult =
@@ -269,6 +277,40 @@ export function isShipRunning(orderId: string): boolean {
   return running.has(orderId)
 }
 
+export type ManualMarkResult =
+  | { ok: true; state: PochtaState }
+  | { ok: false; error: 'order_not_found' | 'not_ems' | 'not_paid' | 'already_shipped' | 'state_save_failed'; message: string; httpStatus: number }
+
+/**
+ * Отметка «отправлен вручную» (manual=true) и её снятие (manual=false). Только наша
+ * отметка: у Почты ничего не трогаем — заказ, созданный при оплате, остаётся в backlog,
+ * но раздел больше не предложит его оформить. Заказ, уже оформленный через раздел
+ * (выпущен трек), отметить нельзя — там отметка только спрятала бы правду.
+ */
+export async function markEmsManual(orderId: string, manual: boolean): Promise<ManualMarkResult> {
+  const row = await getOrderFromSheet(orderId)
+  if (!row) return { ok: false, error: 'order_not_found', message: 'Заказ не найден в таблице', httpStatus: 404 }
+  if (row.orderData.deliveryMethod !== 'ems') return { ok: false, error: 'not_ems', message: 'Это не EMS-заказ', httpStatus: 400 }
+  if (row.sheetStatus !== 'paid') return { ok: false, error: 'not_paid', message: 'Заказ не оплачен', httpStatus: 400 }
+  const state = parsePochtaState(row.pochtaState)
+  if (manual && (state.releasedAt || state.checkinAt)) {
+    return { ok: false, error: 'already_shipped', message: 'Заказ уже оформлен через раздел — отметка не нужна', httpStatus: 409 }
+  }
+  if (manual) {
+    state.manualAt = state.manualAt ?? new Date().toISOString()
+  } else {
+    delete state.manualAt
+  }
+  try {
+    await updatePochtaStateInSheet(orderId, JSON.stringify(state))
+  } catch (e: any) {
+    return { ok: false, error: 'state_save_failed', message: `Не удалось сохранить отметку в таблицу: ${e?.message}`, httpStatus: 500 }
+  }
+  liveCache.delete(orderId)
+  logger.info({ orderId, manual }, manual ? 'EMS: заказ отмечен как отправленный вручную' : 'EMS: отметка «отправлен вручную» снята')
+  return { ok: true, state }
+}
+
 class StateSaveError extends Error {}
 
 /**
@@ -291,6 +333,9 @@ async function runShip(orderId: string, sendingDate: string | null, messaging: E
   if (row.sheetStatus !== 'paid') return fail('not_paid', 400, 'Заказ не оплачен')
 
   const state = parsePochtaState(row.pochtaState)
+  if (state.manualAt) {
+    return fail('manual', 409, 'Заказ отмечен как отправленный вручную — раздел его не оформляет. Если отметка ошибочная, верните заказ в работу.', { state })
+  }
   const warnings: string[] = []
   const now = () => new Date().toISOString()
   const save = async () => {

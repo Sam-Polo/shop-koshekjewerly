@@ -365,6 +365,11 @@ export const api = {
     return emsAction(`/api/ems/${encodeURIComponent(orderId)}/release`, {})
   },
 
+  /** Отметка «отправлен вручную» (мимо раздела); manual=false — вернуть заказ в работу. */
+  async markEmsManual(orderId: string, manual: boolean) {
+    return emsAction(`/api/ems/${encodeURIComponent(orderId)}/manual`, { manual })
+  },
+
   async createManualEmsOrder(payload: any): Promise<{ ok: boolean; orderId: string; total: number; deliveryCost: number; result: string }> {
     return fetchWithAuth('/api/ems/manual-order', {
       method: 'POST',

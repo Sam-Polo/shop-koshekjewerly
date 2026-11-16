@@ -8,7 +8,7 @@ import './App.css'
 
 type EmsStage =
   | 'no_pochta_order' | 'awaiting_date' | 'not_paid' | 'ready' | 'overdue'
-  | 'accepted' | 'in_transit' | 'archived'
+  | 'accepted' | 'in_transit' | 'archived' | 'manual'
 
 type PochtaState = {
   orderId?: number
@@ -20,6 +20,7 @@ type PochtaState = {
   forms?: string
   docsDate?: string
   releasedAt?: string
+  manualAt?: string
   error?: string
 }
 
@@ -108,6 +109,11 @@ function stageView(o: EmsOrder): StageView {
       return { tone: 'done', label: 'В пути', detail: o.live?.operationName ?? undefined }
     case 'archived':
       return { tone: 'muted', label: 'В архиве Почты' }
+    case 'manual':
+      return {
+        tone: 'muted', label: 'Отправлен вручную',
+        detail: 'Оформлен мимо раздела — система его больше не оформляет. Трек покупателю отсюда не уходил.',
+      }
   }
 }
 
@@ -123,6 +129,7 @@ function Cheatsheet() {
         <li>Не успели в этот день — выберите новую дату, нажмите «Перенести дату» и перепечатайте документы.</li>
         <li>«Не хватает денег на балансе» — пополните онлайн-баланс в ЛК otpravka.pochta.ru и нажмите кнопку ещё раз.</li>
         <li>Когда почта примет посылку, нажмите «Отбить» — покупатель получит «Ваш заказ отправлен».</li>
+        <li>Отправили посылку мимо раздела (например, оформили на стойке) — нажмите «Отправлен вручную». Иначе заказ так и будет ждать даты, а «Назначить дату» оформит его второй раз и снова спишет деньги.</li>
       </ol>
     </details>
   )
@@ -195,6 +202,22 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
       : 'Покупатель получит трек-ссылку, трек и бланки запишутся в amoCRM. Отправить?'
     if (!confirm(question)) return
     await runAction(() => api.finishEms(o.orderId), 'Готово: трек отправлен покупателю, документы ниже.')
+  }
+
+  // посылку отправили мимо раздела (баланс Почты пополняется три дня, а ждать нельзя):
+  // отметка убирает кнопки оформления, иначе «Назначить дату» создала бы вторую партию
+  // и списала деньги ещё раз
+  const canMarkManual = ['no_pochta_order', 'awaiting_date', 'not_paid'].includes(o.stage)
+
+  const markManual = async (manual: boolean) => {
+    const question = manual
+      ? 'Отметить, что заказ отправили вручную, мимо раздела?\n\nКнопки оформления пропадут — второй раз его не оформить и деньги с баланса Почты не спишутся. Трек покупателю система не отправит: если ещё не отправили — передайте сами.'
+      : 'Вернуть заказ в работу? Снова появится назначение даты — пользуйтесь им, только если посылку на самом деле не отправляли.'
+    if (!confirm(question)) return
+    await runAction(
+      () => api.markEmsManual(o.orderId, manual),
+      manual ? 'Отмечен как отправленный вручную.' : 'Заказ снова в работе.',
+    )
   }
 
   const notifyShipped = async () => {
@@ -287,6 +310,17 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
               {busy ? 'Почта отвечает…' : buttonLabel}
             </button>
           </div>
+        )}
+
+        {canMarkManual && (
+          <button className="btn ems-btn-ghost" onClick={() => markManual(true)} disabled={busy || o.shipping}>
+            Отправлен вручную
+          </button>
+        )}
+        {o.stage === 'manual' && (
+          <button className="btn ems-btn-ghost" onClick={() => markManual(false)} disabled={busy}>
+            Вернуть в работу
+          </button>
         )}
 
         {o.shpi && (

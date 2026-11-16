@@ -14,7 +14,7 @@ import { appendOrderToSheet, updateOrderStatusInSheet, ensureOrderSheets, getOrd
 import { sendAlert } from './alerts.js';
 import { searchCities, getPickupPoints, calculateDelivery, triggerCdekOrderAsync, getCdekUuidByTrack, downloadCdekBarcode } from './cdek.js';
 import { calculateTariff as calculatePochtaTariff, alertTariffFailure as alertPochtaTariffFailure, downloadF7p, downloadF103, checkinBatch, getCountries as getPochtaCountries, createPochtaOrder, createBatch, getShpiFromBatch, checkRequiredPochtaEnv, pochtaFetch, _batchShipmentsPath } from './pochta.js';
-import { prepareEmsOrder, shipEmsOrder, finishEmsOrder, isShipRunning, listEmsOrders, parsePochtaState, type EmsMessaging, type ShipResult } from './ems-shipping.js';
+import { prepareEmsOrder, shipEmsOrder, finishEmsOrder, markEmsManual, isShipRunning, listEmsOrders, parsePochtaState, type EmsMessaging, type ShipResult } from './ems-shipping.js';
 import { uploadBufferToS3 } from './s3.js';
 import { triggerAmoCrmAsync, updateAmoCrmLeadTrack, updateAmoCrmLeadBarcode, createAmoCrmLead, syncCdekToLead } from './amocrm.js';
 import { buildPaymentForm, buildReceipt, verifyResultSignature, queryOrderState } from './robokassa.js';
@@ -2765,6 +2765,25 @@ app.post('/admin/pochta/release', express.json(), async (req, res) => {
     return res.status(409).json({ ok: false, error: 'already_running', message: 'Оформление этого заказа уже идёт — обновите список через минуту' })
   }
   await respondEmsJob(res, finishEmsOrder(orderId, emsMessaging))
+})
+
+// POST /admin/pochta/manual { orderId, manual: boolean } — отметка «отправлен вручную»:
+// заказ отправили мимо раздела, оформлять его больше нельзя (иначе вторая партия и
+// повторное списание). manual:false — вернуть заказ в работу.
+app.post('/admin/pochta/manual', express.json(), async (req, res) => {
+  const key = req.header('x-admin-key')
+  if (!key || key !== process.env.ADMIN_IMPORT_KEY) {
+    return res.status(401).json({ error: 'unauthorized' })
+  }
+  const { orderId, manual } = req.body ?? {}
+  if (typeof orderId !== 'string' || !orderId) return res.status(400).json({ error: 'orderId required' })
+  if (typeof manual !== 'boolean') return res.status(400).json({ error: 'manual must be boolean' })
+  if (isShipRunning(orderId)) {
+    return res.status(409).json({ ok: false, error: 'already_running', message: 'Оформление этого заказа сейчас идёт — обновите список через минуту' })
+  }
+  const result = await markEmsManual(orderId, manual)
+  if (result.ok) return res.json(result)
+  return res.status(result.httpStatus).json(result)
 })
 
 /** Ждёт оформление не дольше EMS_SHIP_WAIT_MS; дальше оно доходит в фоне, админка видит итог в списке. */
