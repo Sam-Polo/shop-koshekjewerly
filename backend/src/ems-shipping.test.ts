@@ -57,7 +57,7 @@ vi.mock('./amocrm.js', () => ({
 vi.mock('./alerts.js', () => ({ sendAlert: m.sendAlert }))
 
 import {
-  computeEmsStage, parsePochtaState, isIsoDate, moscowToday, shipEmsOrder, prepareEmsOrder,
+  computeEmsStage, parsePochtaState, isIsoDate, moscowToday, shipEmsOrder, finishEmsOrder, prepareEmsOrder,
   listEmsOrders, _resetEmsCaches, type EmsMessaging, type PochtaState,
 } from './ems-shipping.js'
 
@@ -92,6 +92,7 @@ function makeMessaging() {
     sendToCustomer: vi.fn(async (..._a: any[]) => ({ ok: true })),
     sendToManagers: vi.fn(async (..._a: any[]) => {}),
     trackTemplate: vi.fn(async () => 'Трек: {{track-link}} ({{ord}})'),
+    shippedTemplate: vi.fn(async () => 'Отправлен: {{track-link}} ({{ord}})'),
   } satisfies EmsMessaging
 }
 
@@ -232,6 +233,33 @@ describe('shipEmsOrder', () => {
     expect(lastSavedState().error).toBeUndefined()
   })
 
+  // Боевой случай 15.11.2026 (партия 34, electronic-f103=false): Почта ответила на checkin
+  // без f103-sent и без кода ошибки, хотя тариф списала и номер ф.103 присвоила. Раньше
+  // это показывалось менеджеру как «checkin_failed (причина не указана)», и трек не уходил.
+  it('checkin без f103-sent, но с номером ф.103 у партии — это успех, трек уходит', async () => {
+    m.checkinBatch.mockResolvedValue({ f103Sent: false, errorCode: null, raw: '{"f103-sent":false}' })
+    m.getBatch
+      .mockResolvedValueOnce({ name: '24', status: 'CREATED', statusDate: null, listNumber: null, sendingDate: DATE })
+      .mockResolvedValueOnce({ name: '24', status: 'CREATED', statusDate: null, listNumber: 1, sendingDate: DATE })
+    const msg = makeMessaging()
+    const res = await shipEmsOrder('ORD-1', DATE, msg)
+
+    expect(res.ok).toBe(true)
+    expect(m.downloadF103).toHaveBeenCalled()
+    expect(msg.sendToCustomer).toHaveBeenCalledWith('telegram', '123456', 'Трек: https://www.pochta.ru/tracking#LS000000001RU (ORD-1)')
+    expect(lastSavedState().error).toBeUndefined()
+  })
+
+  it('checkin без кода, и номера ф.103 нет — честная ошибка с ответом Почты в алерте', async () => {
+    m.checkinBatch.mockResolvedValue({ f103Sent: false, errorCode: null, raw: '{"weird":1}' })
+    const msg = makeMessaging()
+    const res = await shipEmsOrder('ORD-1', DATE, msg)
+
+    expect(res).toMatchObject({ ok: false, error: 'checkin_failed', code: null })
+    expect(msg.sendToCustomer).not.toHaveBeenCalled()
+    expect(m.sendAlert).toHaveBeenCalledWith(expect.stringContaining('{"weird":1}'), expect.objectContaining({ code: 'POCHTA_CHECKIN_FAILED' }))
+  })
+
   it('checkin уже был (номер ф.103 есть), а запись потерялась — повторно не списывает', async () => {
     m.getOrderFromSheet.mockResolvedValue(makeRow({
       pochtaState: JSON.stringify({ orderId: 777, batch: '24', shpi: 'LS000000001RU', date: DATE }),
@@ -352,6 +380,63 @@ describe('shipEmsOrder', () => {
     expect(res.ok).toBe(true)
     expect(msg.sendToCustomer).not.toHaveBeenCalled()
     if (res.ok) expect(res.warnings.join(' ')).toContain('chat_id')
+  })
+})
+
+describe('finishEmsOrder (дооформить: документы и трек без даты и оплаты)', () => {
+  // так выглядел боевой заказ на 17.11: ложная ошибка checkin, посылку сдали по документам
+  // из ЛК, партия уже SENT, а трек покупателю и в amoCRM так и не ушёл
+  const stuck = () => makeRow({
+    pochtaState: JSON.stringify({ orderId: 777, batch: '34', date: '2026-11-15', shpi: 'LS000000240RU', error: 'CHECKIN_FAILED' }),
+  })
+
+  it('посылка уже у почты: документы скачаны, покупателю сразу «отправлен», дата и оплата не трогаются', async () => {
+    m.getOrderFromSheet.mockResolvedValue(stuck())
+    m.getBatch.mockResolvedValue({ name: '34', status: 'SENT', statusDate: null, listNumber: 1, sendingDate: '2026-11-15' })
+    const msg = makeMessaging()
+    const res = await finishEmsOrder('ORD-1', msg)
+
+    expect(res.ok).toBe(true)
+    expect(m.createBatch).not.toHaveBeenCalled()
+    expect(m.setBatchSendingDate).not.toHaveBeenCalled()
+    expect(m.checkinBatch).not.toHaveBeenCalled()
+    expect(m.downloadF103).toHaveBeenCalledWith('34')
+    expect(m.downloadF7p).toHaveBeenCalledWith(777)
+    expect(msg.sendToCustomer).toHaveBeenCalledWith('telegram', '123456', 'Отправлен: https://www.pochta.ru/tracking#LS000000240RU (ORD-1)')
+    expect(m.updatePochtaInfoInSheet).toHaveBeenCalledWith('ORD-1', 'LS000000240RU')
+    expect(m.setAmoCrmLeadBarcodeUrl).toHaveBeenCalledWith(42, expect.stringContaining('pochta-labels/forms-777-2026-11-15-'))
+    // кнопка «Отбить» не должна отправить «отправлен» второй раз
+    const note = String(m.updateOrderAdminNoteInSheet.mock.calls[0][1])
+    expect(note).toContain('track: https://www.pochta.ru/tracking#LS000000240RU')
+    expect(note).toContain('shipped_notified')
+    expect(String(msg.sendToManagers.mock.calls[0][1])).toContain('трек отправлен покупателю')
+    const st = lastSavedState()
+    expect(st.error).toBeUndefined()
+    expect(st.checkinAt).toBeTruthy()
+    expect(st.releasedAt).toBeTruthy()
+  })
+
+  it('партия оплачена, но ещё не сдана — обычный трек «скоро уедет»', async () => {
+    m.getOrderFromSheet.mockResolvedValue(stuck())
+    m.getBatch.mockResolvedValue({ name: '34', status: 'CREATED', statusDate: null, listNumber: 1, sendingDate: '2026-11-15' })
+    const msg = makeMessaging()
+    expect((await finishEmsOrder('ORD-1', msg)).ok).toBe(true)
+    expect(msg.sendToCustomer).toHaveBeenCalledWith('telegram', '123456', 'Трек: https://www.pochta.ru/tracking#LS000000240RU (ORD-1)')
+  })
+
+  it('партия не оплачена — дооформлять нечего, просит назначить дату', async () => {
+    m.getOrderFromSheet.mockResolvedValue(stuck())
+    m.getBatch.mockResolvedValue({ name: '34', status: 'CREATED', statusDate: null, listNumber: null, sendingDate: '2026-11-15' })
+    const res = await finishEmsOrder('ORD-1', makeMessaging())
+    expect(res).toMatchObject({ ok: false, error: 'not_checked_in' })
+    expect(m.checkinBatch).not.toHaveBeenCalled()
+  })
+
+  it('партии нет — просит назначить дату и ничего не создаёт', async () => {
+    const res = await finishEmsOrder('ORD-1', makeMessaging())
+    expect(res).toMatchObject({ ok: false, error: 'no_batch' })
+    expect(m.createBatch).not.toHaveBeenCalled()
+    expect(m.createPochtaOrder).not.toHaveBeenCalled()
   })
 })
 

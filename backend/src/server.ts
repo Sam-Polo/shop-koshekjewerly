@@ -14,7 +14,7 @@ import { appendOrderToSheet, updateOrderStatusInSheet, ensureOrderSheets, getOrd
 import { sendAlert } from './alerts.js';
 import { searchCities, getPickupPoints, calculateDelivery, triggerCdekOrderAsync, getCdekUuidByTrack, downloadCdekBarcode } from './cdek.js';
 import { calculateTariff as calculatePochtaTariff, alertTariffFailure as alertPochtaTariffFailure, downloadF7p, downloadF103, checkinBatch, getCountries as getPochtaCountries, createPochtaOrder, createBatch, getShpiFromBatch, checkRequiredPochtaEnv, pochtaFetch, _batchShipmentsPath } from './pochta.js';
-import { prepareEmsOrder, shipEmsOrder, isShipRunning, listEmsOrders, parsePochtaState, type EmsMessaging } from './ems-shipping.js';
+import { prepareEmsOrder, shipEmsOrder, finishEmsOrder, isShipRunning, listEmsOrders, parsePochtaState, type EmsMessaging, type ShipResult } from './ems-shipping.js';
 import { uploadBufferToS3 } from './s3.js';
 import { triggerAmoCrmAsync, updateAmoCrmLeadTrack, updateAmoCrmLeadBarcode, createAmoCrmLead, syncCdekToLead } from './amocrm.js';
 import { buildPaymentForm, buildReceipt, verifyResultSignature, queryOrderState } from './robokassa.js';
@@ -2698,6 +2698,18 @@ const emsMessaging: EmsMessaging = {
     }
     return DEFAULT_TRACK_MESSAGE
   },
+  shippedTemplate: async () => {
+    try {
+      const sheetId = process.env.IMPORT_SHEET_ID
+      if (sheetId) {
+        const settings = await getCachedOrdersSettings(sheetId)
+        if (settings.shippedMessage) return settings.shippedMessage
+      }
+    } catch {
+      // настройки недоступны — шлём дефолтный текст
+    }
+    return DEFAULT_SHIPPED_MESSAGE
+  },
 }
 
 // GET /admin/pochta/orders — EMS-заказы с живым статусом у Почты
@@ -2737,7 +2749,26 @@ app.post('/admin/pochta/ship', express.json(), async (req, res) => {
     return res.status(409).json({ ok: false, error: 'already_running', message: 'Оформление этого заказа уже идёт — обновите список через минуту' })
   }
 
-  const job = shipEmsOrder(orderId, sendingDate, emsMessaging)
+  await respondEmsJob(res, shipEmsOrder(orderId, sendingDate, emsMessaging))
+})
+
+// POST /admin/pochta/release { orderId } — дооформить заказ с уже оплаченной партией:
+// документы + трек покупателю, без смены даты и без оплаты (кнопка «Отправить трек»)
+app.post('/admin/pochta/release', express.json(), async (req, res) => {
+  const key = req.header('x-admin-key')
+  if (!key || key !== process.env.ADMIN_IMPORT_KEY) {
+    return res.status(401).json({ error: 'unauthorized' })
+  }
+  const { orderId } = req.body ?? {}
+  if (typeof orderId !== 'string' || !orderId) return res.status(400).json({ error: 'orderId required' })
+  if (isShipRunning(orderId)) {
+    return res.status(409).json({ ok: false, error: 'already_running', message: 'Оформление этого заказа уже идёт — обновите список через минуту' })
+  }
+  await respondEmsJob(res, finishEmsOrder(orderId, emsMessaging))
+})
+
+/** Ждёт оформление не дольше EMS_SHIP_WAIT_MS; дальше оно доходит в фоне, админка видит итог в списке. */
+async function respondEmsJob(res: express.Response, job: Promise<ShipResult>): Promise<void> {
   let timer: NodeJS.Timeout | undefined
   const result = await Promise.race([
     job,
@@ -2745,11 +2776,12 @@ app.post('/admin/pochta/ship', express.json(), async (req, res) => {
   ])
   clearTimeout(timer)
   if (!result) {
-    return res.status(202).json({ ok: true, pending: true, message: 'Почта отвечает долго — оформление продолжается, обновите список через минуту' })
+    res.status(202).json({ ok: true, pending: true, message: 'Почта отвечает долго — оформление продолжается, обновите список через минуту' })
+    return
   }
-  if (result.ok) return res.json(result)
-  return res.status(result.httpStatus).json(result)
-})
+  if (result.ok) { res.json(result); return }
+  res.status(result.httpStatus).json(result)
+}
 
 // латиница в загран-адресе и имени — тот же фильтр, что в мини-аппе (Почта отклоняет кириллицу)
 const LATIN_TEXT_RE = /^[A-Za-z0-9\s.,'\-/()#&]+$/

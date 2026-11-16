@@ -72,6 +72,7 @@ function errorText(code?: string): string {
   if (!code) return ''
   if (code === 'NOT_ENOUGH_FUNDS') return 'Не хватает денег на балансе Почты — пополните онлайн-баланс в ЛК otpravka.pochta.ru и нажмите «Повторить».'
   if (code === 'PAST_DUE_DATE') return 'Дата сдачи прошла — выберите новую.'
+  if (code === 'CHECKIN_FAILED') return 'Почта не подтвердила оплату партии. Нажмите «Повторить»: если оплата на самом деле прошла, оформление продолжится без повторного списания.'
   return `Ошибка Почты: ${code}`
 }
 
@@ -151,18 +152,19 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
     else { buttonLabel = 'Дата назначена'; buttonDisabled = true }
   }
 
-  const ship = async () => {
-    const charging = !s.checkinAt
-    const question = charging
-      ? `Назначить отправку ${fmtDay(date)}?\n\nС баланса Почты спишется доставка, покупатель получит трек, отделение ${OFFICE} будет ждать посылку в этот день.`
-      : `Перенести отправку на ${fmtDay(date)}?\n\nДокументы с прежней датой станут недействительны — распечатайте новые.`
-    if (o.stage !== 'not_paid' && !confirm(question)) return
+  // Партия оплачена, а трек покупателю не ушёл: оформление оборвалось после оплаты
+  // (так было с первым боевым заказом 15.11 — ложная ошибка checkin, посылку сдали по
+  // документам из ЛК Почты). Кнопка ниже дооформит заказ без даты и без оплаты.
+  const trackMissing = !o.shpi && !s.releasedAt && ['ready', 'overdue', 'accepted', 'in_transit', 'archived'].includes(o.stage)
+  const atPost = ['accepted', 'in_transit', 'archived'].includes(o.stage)
+
+  const runAction = async (call: () => ReturnType<typeof api.shipEms>, okText: string) => {
     setBusy(true)
     setResult(null)
     try {
-      const r = await api.shipEms(o.orderId, date)
+      const r = await call()
       if (r.pending) setResult({ tone: 'warn', text: r.message || 'Почта отвечает долго — обновите список через минуту.' })
-      else if (r.ok) setResult({ tone: r.warnings?.length ? 'warn' : 'ok', text: 'Готово: документы и трек ниже.', details: r.warnings })
+      else if (r.ok) setResult({ tone: r.warnings?.length ? 'warn' : 'ok', text: okText, details: r.warnings })
       else setResult({ tone: 'bad', text: r.message || r.error || 'Не получилось' })
       onChanged()
     } catch (e: any) {
@@ -176,6 +178,23 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
     } finally {
       setBusy(false)
     }
+  }
+
+  const ship = async () => {
+    const charging = !s.checkinAt
+    const question = charging
+      ? `Назначить отправку ${fmtDay(date)}?\n\nС баланса Почты спишется доставка, покупатель получит трек, отделение ${OFFICE} будет ждать посылку в этот день.`
+      : `Перенести отправку на ${fmtDay(date)}?\n\nДокументы с прежней датой станут недействительны — распечатайте новые.`
+    if (o.stage !== 'not_paid' && !confirm(question)) return
+    await runAction(() => api.shipEms(o.orderId, date), 'Готово: документы и трек ниже.')
+  }
+
+  const finish = async () => {
+    const question = atPost
+      ? 'Покупатель получит «Ваш заказ отправлен» с трек-ссылкой, трек и бланки запишутся в amoCRM. Отправить?'
+      : 'Покупатель получит трек-ссылку, трек и бланки запишутся в amoCRM. Отправить?'
+    if (!confirm(question)) return
+    await runAction(() => api.finishEms(o.orderId), 'Готово: трек отправлен покупателю, документы ниже.')
   }
 
   const notifyShipped = async () => {
@@ -204,7 +223,7 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
   }
 
   return (
-    <div className={`ems-card ems-card--${view.tone}`}>
+    <div className={`ems-card ems-card--${trackMissing ? 'bad' : view.tone}`}>
       <div className="ems-card-main">
         <div className="ems-card-title">
           <code>{o.orderId}</code>
@@ -229,8 +248,19 @@ function EmsCard({ o, today, onChanged }: { o: EmsOrder; today: string; onChange
 
       <div className="ems-card-side">
         <div className={`ems-stage ems-stage--${view.tone}`}>{o.shipping ? 'Оформляется…' : view.label}</div>
-        {view.detail && <div className="ems-stage-detail">{view.detail}</div>}
+        {view.detail && !trackMissing && <div className="ems-stage-detail">{view.detail}</div>}
         {o.liveError && <div className="ems-warn-inline">Почта не ответила — статус может быть неточным.</div>}
+
+        {trackMissing && (
+          <>
+            <div className="ems-result ems-result--bad">
+              Трек покупателю не отправлен — у него только подтверждение заказа. Трека нет и в amoCRM.
+            </div>
+            <button className="btn ems-btn-primary" onClick={finish} disabled={busy || o.shipping}>
+              {busy ? 'Почта отвечает…' : 'Отправить трек покупателю'}
+            </button>
+          </>
+        )}
 
         {(o.shpi || s.f103 || s.forms) && (
           <div className="ems-links">

@@ -394,6 +394,7 @@ export async function setBatchSendingDate(batchName: string, date: string): Prom
   return {
     f103Sent: data?.['f103-sent'] === true,
     errorCode: (data?.['error-code'] as string) ?? null,
+    raw: JSON.stringify(data ?? null).slice(0, 300),
   }
 }
 
@@ -467,10 +468,15 @@ export function _batchShipmentsPath(batchName: string): string {
 // ── Checkin партии (присвоение номера списка) ─────────────────────────────────
 
 export interface PochtaCheckinResult {
-  /** сформирован ли ф.103 — единственный надёжный признак успеха */
+  /**
+   * ушла ли электронная ф.103 в отделение. НЕ признак успеха checkin: у партий с
+   * electronic-f103=false Почта отвечает false и при успешном checkin (см. checkinBatch)
+   */
   f103Sent: boolean
   /** код отказа Почты, если checkin не прошёл (напр. NOT_ENOUGH_FUNDS) */
   errorCode: string | null
+  /** сырой ответ Почты (обрезанный) — для логов и алертов, если ответ непонятный */
+  raw: string
 }
 
 /**
@@ -490,15 +496,22 @@ export interface PochtaCheckinResult {
  * `OFFLINE_BALANCE_FORBIDDEN` (классическая схема на аккаунте выключена). На этом
  * застряли с 15.09 по 02.11.2026.
  *
- * Отвечает HTTP 200 и в случае отказа тоже — успех определяется полем f103-sent,
- * а не статусом ответа. Ожидаемый отказ: `NOT_ENOUGH_FUNDS` — на онлайн-балансе
- * меньше стоимости пересылки партии. Именно на этом шаге списываются деньги.
+ * Отвечает HTTP 200 и в случае отказа тоже: отказ виден по `error-code` (ожидаемый —
+ * `NOT_ENOUGH_FUNDS`, на онлайн-балансе меньше стоимости пересылки). Именно на этом
+ * шаге списываются деньги.
+ *
+ * Успех НЕЛЬЗЯ судить по `f103-sent`: у партии с `electronic-f103: false` Почта
+ * отвечает `f103-sent: false` без кода ошибки, хотя checkin прошёл — тариф списан,
+ * номер ф.103 присвоен, посылку принимают по распечатанной ф.103. Так было с первым
+ * боевым заказом (партия 34, 15.11.2026). Надёжный признак — `list-number` у партии
+ * (getBatch), его и проверяет ems-shipping.ts.
  */
 export async function checkinBatch(batchName: string): Promise<PochtaCheckinResult> {
   const data = await pochtaFetch('POST', `/1.0/batch/${encodeURIComponent(batchName)}/checkin?useOnlineBalance=true`) as any
   return {
     f103Sent: data?.['f103-sent'] === true,
     errorCode: (data?.['error-code'] as string) ?? null,
+    raw: JSON.stringify(data ?? null).slice(0, 300),
   }
 }
 

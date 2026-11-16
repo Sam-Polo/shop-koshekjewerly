@@ -75,6 +75,24 @@ router.post('/:orderId/ship', async (req, res) => {
   }
 })
 
+// POST /api/ems/:orderId/release — дооформить: документы + трек покупателю у заказа,
+// чья партия уже оплачена (дату и оплату не трогает)
+router.post('/:orderId/release', async (req, res) => {
+  const { url, key } = backend()
+  if (!key) return res.status(500).json({ error: 'ADMIN_IMPORT_KEY not configured' })
+  try {
+    const r = await axios.post(
+      `${url}/admin/pochta/release`,
+      { orderId: req.params.orderId },
+      { headers: { 'x-admin-key': key }, timeout: 70_000 },
+    )
+    invalidateOrdersCache()
+    res.status(r.status).json(r.data)
+  } catch (error: any) {
+    relayError(res, error, 'EMS-дооформление')
+  }
+})
+
 // POST /api/ems/manual-order — оплаченный EMS-заказ, пришедший не через мини-апп
 router.post('/manual-order', async (req, res) => {
   const { url, key } = backend()

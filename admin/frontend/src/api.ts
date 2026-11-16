@@ -355,28 +355,14 @@ export const api = {
     return fetchWithAuth('/api/ems/countries')
   },
 
-  /**
-   * Назначить/перенести дату отправки. Отказы Почты (не хватает денег, не та дата)
-   * приходят с ok:false и текстом для менеджера — их не бросаем, а возвращаем как есть.
-   */
-  async shipEms(orderId: string, sendingDate: string): Promise<{ ok: boolean; pending?: boolean; message?: string; code?: string | null; warnings?: string[]; error?: string }> {
-    const token = getToken()
-    const response = await fetch(`${API_URL}/api/ems/${encodeURIComponent(orderId)}/ship`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ sendingDate })
-    })
-    if (response.status === 401) {
-      removeToken()
-      window.location.href = '/'
-      throw new Error('unauthorized')
-    }
-    const data = await response.json().catch(() => null)
-    if (data && typeof data === 'object') {
-      if (response.ok || data.message) return data
-      throw new Error(data.detail ? `${data.error}: ${data.detail}` : (data.error || `Ошибка ${response.status}`))
-    }
-    throw new Error(`Ошибка ${response.status}: ${response.statusText}`)
+  /** Назначить/перенести дату отправки (партия, оплата с баланса Почты, документы, трек). */
+  async shipEms(orderId: string, sendingDate: string) {
+    return emsAction(`/api/ems/${encodeURIComponent(orderId)}/ship`, { sendingDate })
+  },
+
+  /** Дооформить заказ с уже оплаченной партией: документы + трек покупателю, без даты и оплаты. */
+  async finishEms(orderId: string) {
+    return emsAction(`/api/ems/${encodeURIComponent(orderId)}/release`, {})
   },
 
   async createManualEmsOrder(payload: any): Promise<{ ok: boolean; orderId: string; total: number; deliveryCost: number; result: string }> {
@@ -397,3 +383,28 @@ export const api = {
   }
 }
 
+type EmsActionResult = { ok: boolean; pending?: boolean; message?: string; code?: string | null; warnings?: string[]; error?: string }
+
+/**
+ * Действие раздела EMS. Отказы Почты (не хватает денег, не та дата) приходят с ok:false
+ * и текстом для менеджера — их не бросаем, а возвращаем как есть.
+ */
+async function emsAction(url: string, body: Record<string, unknown>): Promise<EmsActionResult> {
+  const token = getToken()
+  const response = await fetch(`${API_URL}${url}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body)
+  })
+  if (response.status === 401) {
+    removeToken()
+    window.location.href = '/'
+    throw new Error('unauthorized')
+  }
+  const data = await response.json().catch(() => null)
+  if (data && typeof data === 'object') {
+    if (response.ok || data.message) return data
+    throw new Error(data.detail ? `${data.error}: ${data.detail}` : (data.error || `Ошибка ${response.status}`))
+  }
+  throw new Error(`Ошибка ${response.status}: ${response.statusText}`)
+}

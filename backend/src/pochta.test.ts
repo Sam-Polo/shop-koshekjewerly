@@ -376,7 +376,7 @@ describe('setBatchSendingDate', () => {
   it('posts year/month/day path segments', async () => {
     vi.stubGlobal('fetch', mockFetch([{ ok: true, body: { 'f103-sent': true } }]))
     const res = await pochta.setBatchSendingDate('24', '2026-11-05')
-    expect(res).toEqual({ f103Sent: true, errorCode: null })
+    expect(res).toMatchObject({ f103Sent: true, errorCode: null })
     const [url, init] = ((fetch as any).mock.calls as [string, RequestInit][])[0]
     expect(url).toContain('/1.0/batch/24/sending/2026/11/5')
     expect(init.method).toBe('POST')
@@ -415,7 +415,7 @@ describe('checkinBatch', () => {
   it('reports success when f103 was sent', async () => {
     vi.stubGlobal('fetch', mockFetch([{ ok: true, body: { 'f103-sent': true } }]))
     const res = await pochta.checkinBatch('batch-1')
-    expect(res).toEqual({ f103Sent: true, errorCode: null })
+    expect(res).toMatchObject({ f103Sent: true, errorCode: null })
   })
 
   // Почта отвечает HTTP 200 и при отказе — судить об успехе можно ТОЛЬКО по f103-sent
@@ -424,7 +424,15 @@ describe('checkinBatch', () => {
       { ok: true, body: { 'error-code': 'NOT_ENOUGH_FUNDS', 'f103-sent': false } },
     ]))
     const res = await pochta.checkinBatch('batch-1')
-    expect(res).toEqual({ f103Sent: false, errorCode: 'NOT_ENOUGH_FUNDS' })
+    expect(res).toMatchObject({ f103Sent: false, errorCode: 'NOT_ENOUGH_FUNDS' })
+  })
+
+  // успех без f103-sent (партия с electronic-f103=false, 15.11.2026) — решать по list-number
+  // партии должен вызывающий код, а сырой ответ нужен ему для лога и алерта
+  it('keeps the raw response when Pochta answers without f103-sent and without an error code', async () => {
+    vi.stubGlobal('fetch', mockFetch([{ ok: true, body: { 'f103-sent': false } }]))
+    const res = await pochta.checkinBatch('34')
+    expect(res).toEqual({ f103Sent: false, errorCode: null, raw: '{"f103-sent":false}' })
   })
 
   it('posts to the batch checkin endpoint', async () => {

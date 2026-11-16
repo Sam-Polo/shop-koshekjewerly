@@ -138,6 +138,8 @@ export interface EmsMessaging {
   sendToManagers(platform: Platform, html: string): Promise<void>
   /** шаблон трек-сообщения покупателю (настройки админки или дефолт) */
   trackTemplate(): Promise<string>
+  /** шаблон «заказ отправлен» — когда трек выпускается для посылки, которую почта уже приняла */
+  shippedTemplate(): Promise<string>
 }
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
@@ -209,6 +211,7 @@ export async function prepareEmsOrder(order: Order): Promise<void> {
 export type ShipError =
   | 'bad_date' | 'past_date' | 'pochta_env' | 'order_not_found' | 'not_ems' | 'not_paid'
   | 'no_recipient' | 'already_accepted' | 'date_rejected' | 'checkin_failed'
+  | 'no_batch' | 'not_checked_in'
   | 'pochta_failed' | 'state_save_failed'
 
 export type ShipResult =
@@ -237,9 +240,23 @@ const running = new Map<string, Promise<ShipResult>>()
  * двойной клик не создаст вторую партию. Никогда не бросает.
  */
 export function shipEmsOrder(orderId: string, sendingDate: string, messaging: EmsMessaging): Promise<ShipResult> {
+  return startJob(orderId, () => runShip(orderId, sendingDate, messaging))
+}
+
+/**
+ * Дооформить заказ, у которого партия уже оплачена (checkin прошёл): скачать документы
+ * и выпустить трек, если этого не случилось. Дату не трогает и не платит. Нужна, когда
+ * оформление оборвалось после checkin — так вышло 15.11.2026 с первым боевым заказом:
+ * ложная ошибка checkin, а посылку тем временем сдали по документам из ЛК Почты.
+ */
+export function finishEmsOrder(orderId: string, messaging: EmsMessaging): Promise<ShipResult> {
+  return startJob(orderId, () => runShip(orderId, null, messaging))
+}
+
+function startJob(orderId: string, run: () => Promise<ShipResult>): Promise<ShipResult> {
   const inFlight = running.get(orderId)
   if (inFlight) return inFlight
-  const job = runShip(orderId, sendingDate, messaging).finally(() => {
+  const job = run().finally(() => {
     running.delete(orderId)
     liveCache.delete(orderId)
   })
@@ -254,12 +271,18 @@ export function isShipRunning(orderId: string): boolean {
 
 class StateSaveError extends Error {}
 
-async function runShip(orderId: string, sendingDate: string, messaging: EmsMessaging): Promise<ShipResult> {
+/**
+ * sendingDate — назначить/перенести дату и пройти checkin; null — только дооформить
+ * (документы + трек) уже оплаченную партию, ничего не меняя у Почты.
+ */
+async function runShip(orderId: string, sendingDate: string | null, messaging: EmsMessaging): Promise<ShipResult> {
   const fail = (error: ShipError, httpStatus: number, message: string, extra: Partial<Extract<ShipResult, { ok: false }>> = {}): ShipResult =>
     ({ ok: false, error, message, httpStatus, ...extra })
 
-  if (!isIsoDate(sendingDate)) return fail('bad_date', 400, 'Дата должна быть в формате ГГГГ-ММ-ДД')
-  if (sendingDate < moscowToday()) return fail('past_date', 400, `${fmtDay(sendingDate)} уже прошло — выберите сегодня или позже`)
+  if (sendingDate !== null) {
+    if (!isIsoDate(sendingDate)) return fail('bad_date', 400, 'Дата должна быть в формате ГГГГ-ММ-ДД')
+    if (sendingDate < moscowToday()) return fail('past_date', 400, `${fmtDay(sendingDate)} уже прошло — выберите сегодня или позже`)
+  }
   if (!checkRequiredPochtaEnv()) return fail('pochta_env', 500, 'На сервере не заданы ключи Почты (алерт уже в канале ошибок)')
 
   const row = await getOrderFromSheet(orderId)
@@ -289,6 +312,9 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
         if (found.barcode) state.shpi = found.barcode
       }
     }
+    if (sendingDate === null && !state.batch) {
+      return fail('no_batch', 409, 'Партии у Почты ещё нет — сначала назначьте дату отправки', { state })
+    }
     if (!state.orderId) {
       state.orderId = (await findBacklogOrderByOrderNum(orderId)) ?? undefined
       if (!state.orderId) {
@@ -301,7 +327,8 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
     }
 
     // 2. Партия сразу с нужной датой: Почта присваивает ШПИ.
-    if (!state.batch) {
+    //    (sendingDate тут не null: без партии режим «дооформить» вернулся выше)
+    if (!state.batch && sendingDate !== null) {
       try {
         state.batch = await createBatch([state.orderId], sendingDate)
       } catch (e: any) {
@@ -311,6 +338,7 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
       state.date = sendingDate
       await save()
     }
+    if (!state.batch) throw new Error('партия не создана') // недостижимо: оба пути выше её задают
     if (!state.shpi) {
       for (let i = 0; i < 5 && !state.shpi; i++) {
         state.shpi = (await getShpiFromBatch(state.batch).catch(() => null)) ?? undefined
@@ -320,38 +348,54 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
 
     // 3. Дата и checkin. Что прошло, а что нет, спрашиваем у самой Почты.
     const info = await getBatch(state.batch)
-    if (info.status && info.status !== 'CREATED') {
-      // FROZEN/ACCEPTED/SENT: отделение уже принимает или приняло партию — дату не трогаем
-      if (info.sendingDate !== sendingDate) {
-        return fail('already_accepted', 409, 'Посылку уже приняли на почте — дату отправки менять нельзя', { state })
-      }
-    } else if (info.sendingDate !== sendingDate) {
-      const r = await setBatchSendingDate(state.batch, sendingDate)
-      if (r.errorCode && !r.f103Sent) {
-        state.error = r.errorCode
-        state.errorAt = now()
-        await save()
-        return fail('date_rejected', 200, `Почта не приняла дату: ${checkinErrorMessage(r.errorCode)}`, { code: r.errorCode, state })
-      }
-    }
-    state.date = sendingDate
+    // FROZEN/ACCEPTED/SENT/ARCHIVED: отделение уже принимает или приняло посылку
+    const alreadyAtPost = !!info.status && info.status !== 'CREATED'
 
-    if (info.listNumber == null) {
-      const ci = await checkinBatch(state.batch)
-      if (!ci.f103Sent) {
-        state.error = ci.errorCode ?? 'CHECKIN_FAILED'
-        state.errorAt = now()
-        await save()
-        sendAlert(
-          `Pochta: партия ${state.batch} (заказ ${orderId}) не прошла checkin: ${ci.errorCode ?? 'причина не указана'}. Менеджер видит это в админке.`,
-          {
-            tag: 'pochta', level: 'moderate', code: 'POCHTA_CHECKIN_FAILED',
-            hint: ci.errorCode === 'NOT_ENOUGH_FUNDS'
-              ? 'пополнить онлайн-баланс в ЛК otpravka.pochta.ru и нажать «Назначить дату» ещё раз'
-              : 'см. docs/integrations/pochta-ems.md',
-          },
-        ).catch(() => {})
-        return fail('checkin_failed', 200, checkinErrorMessage(ci.errorCode), { code: ci.errorCode, state })
+    if (sendingDate === null) {
+      // дооформление: дату и оплату не трогаем, только убеждаемся, что checkin был
+      if (info.listNumber == null) {
+        return fail('not_checked_in', 409, 'Почта ещё не приняла оплату партии — назначьте дату отправки', { state })
+      }
+      if (info.sendingDate) state.date = info.sendingDate
+    } else {
+      if (alreadyAtPost) {
+        if (info.sendingDate !== sendingDate) {
+          return fail('already_accepted', 409, 'Посылку уже приняли на почте — дату отправки менять нельзя', { state })
+        }
+      } else if (info.sendingDate !== sendingDate) {
+        const r = await setBatchSendingDate(state.batch, sendingDate)
+        if (r.errorCode && !r.f103Sent) {
+          state.error = r.errorCode
+          state.errorAt = now()
+          await save()
+          return fail('date_rejected', 200, `Почта не приняла дату: ${checkinErrorMessage(r.errorCode)}`, { code: r.errorCode, state })
+        }
+      }
+      state.date = sendingDate
+
+      if (info.listNumber == null) {
+        const ci = await checkinBatch(state.batch)
+        logger.info({ orderId, batch: state.batch, response: ci.raw }, 'EMS: ответ Почты на checkin')
+        // Успех — номер ф.103 у партии, а не f103-sent: при electronic-f103=false Почта
+        // отвечает f103-sent:false без кода ошибки, хотя checkin прошёл и тариф списан
+        // (первый боевой заказ, партия 34, 15.11.2026 — менеджер увидел «ошибку»,
+        // а посылку тем временем приняли по документам из ЛК)
+        const passed = ci.f103Sent || (!ci.errorCode && (await getBatch(state.batch)).listNumber != null)
+        if (!passed) {
+          state.error = ci.errorCode ?? 'CHECKIN_FAILED'
+          state.errorAt = now()
+          await save()
+          sendAlert(
+            `Pochta: партия ${state.batch} (заказ ${orderId}) не прошла checkin: ${ci.errorCode ?? `причина не указана, ответ Почты ${ci.raw}`}. Менеджер видит это в админке.`,
+            {
+              tag: 'pochta', level: 'moderate', code: 'POCHTA_CHECKIN_FAILED',
+              hint: ci.errorCode === 'NOT_ENOUGH_FUNDS'
+                ? 'пополнить онлайн-баланс в ЛК otpravka.pochta.ru и нажать «Назначить дату» ещё раз'
+                : 'см. docs/integrations/pochta-ems.md',
+            },
+          ).catch(() => {})
+          return fail('checkin_failed', 200, checkinErrorMessage(ci.errorCode), { code: ci.errorCode, state })
+        }
       }
     }
     // если listNumber уже был — checkin прошёл раньше, а запись о нём потерялась
@@ -398,13 +442,16 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
       } else if (!state.shpi) {
         warnings.push('Почта ещё не присвоила ШПИ — трек покупателю не отправлен. Нажмите кнопку ещё раз через минуту.')
       } else {
-        await releaseTrack(row, state, messaging, warnings)
+        await releaseTrack(row, state, messaging, warnings, alreadyAtPost)
         state.releasedAt = now()
       }
       await save()
     }
 
-    logger.info({ orderId, batch: state.batch, date: state.date, warnings: warnings.length }, 'EMS: дата отправки назначена')
+    logger.info(
+      { orderId, batch: state.batch, date: state.date, warnings: warnings.length, finishOnly: sendingDate === null },
+      sendingDate === null ? 'EMS: заказ дооформлен' : 'EMS: дата отправки назначена',
+    )
     return { ok: true, state, warnings }
   } catch (e: any) {
     if (e instanceof StateSaveError) {
@@ -426,8 +473,12 @@ async function runShip(orderId: string, sendingDate: string, messaging: EmsMessa
   }
 }
 
-/** Выпуск трека: ЛК мини-аппа, amoCRM, покупатель, канал заказов. Сбои — в warnings и алерты. */
-async function releaseTrack(row: SheetOrder, state: PochtaState, messaging: EmsMessaging, warnings: string[]): Promise<void> {
+/**
+ * Выпуск трека: ЛК мини-аппа, amoCRM, покупатель, канал заказов. Сбои — в warnings и алерты.
+ * alreadyAtPost — почта уже приняла посылку (трек выпускается при дооформлении): тогда
+ * покупателю сразу «заказ отправлен» с треком, а не «посылочка скоро уедет».
+ */
+async function releaseTrack(row: SheetOrder, state: PochtaState, messaging: EmsMessaging, warnings: string[], alreadyAtPost: boolean): Promise<void> {
   const orderId = row.orderId
   const shpi = state.shpi!
   const trackingUrl = `https://www.pochta.ru/tracking#${shpi}`
@@ -454,16 +505,18 @@ async function releaseTrack(row: SheetOrder, state: PochtaState, messaging: EmsM
   }
 
   if (row.customerChatId) {
-    const template = await messaging.trackTemplate()
+    const template = alreadyAtPost ? await messaging.shippedTemplate() : await messaging.trackTemplate()
     const text = template
       .replace(/\{\{track\}\}/g, shpi)
       .replace(/\{\{track-link\}\}/g, trackingUrl)
       .replace(/\{\{ord\}\}/g, orderId)
     const sent = await messaging.sendToCustomer(platform, row.customerChatId, text)
     if (sent.ok) {
-      const line = `track: ${trackingUrl}`
-      if (!row.adminNote.includes(line)) {
-        updateOrderAdminNoteInSheet(orderId, row.adminNote ? `${row.adminNote}\n${line}` : line).catch(() => {})
+      // shipped_notified — та же метка, что ставит кнопка «Отбить»: второй раз не отобьют
+      const lines = [`track: ${trackingUrl}`, ...(alreadyAtPost ? ['shipped_notified'] : [])]
+        .filter(l => !row.adminNote.includes(l))
+      if (lines.length) {
+        updateOrderAdminNoteInSheet(orderId, [row.adminNote, ...lines].filter(Boolean).join('\n')).catch(() => {})
       }
     } else {
       warnings.push(`трек не доставлен покупателю: ${sent.errorDescription ?? 'неизвестная ошибка'}`)
@@ -481,11 +534,10 @@ async function releaseTrack(row: SheetOrder, state: PochtaState, messaging: EmsM
     state.f103 ? `📄 Ф.103: ${state.f103}` : '⚠️ ф.103 не скачалась — возьмите в админке → EMS позже',
     state.forms ? `🏷 Бланки: ${state.forms}` : '⚠️ бланки не скачались — возьмите в админке → EMS позже',
   ].join('\n')
-  await messaging.sendToManagers(
-    platform,
-    `📦 <b>EMS: назначена отправка</b>\nЗаказ <code>${orderId}</code> — сдать в отделение ${office} <b>${fmtDay(state.date!)}</b>\n` +
-    `ШПИ: <code>${shpi}</code>\n${trackingUrl}\n\n${docs}`,
-  ).catch(() => {})
+  const head = alreadyAtPost
+    ? `📦 <b>EMS: трек отправлен покупателю</b>\nЗаказ <code>${orderId}</code> — почта уже приняла посылку (дата сдачи ${fmtDay(state.date!)})\n`
+    : `📦 <b>EMS: назначена отправка</b>\nЗаказ <code>${orderId}</code> — сдать в отделение ${office} <b>${fmtDay(state.date!)}</b>\n`
+  await messaging.sendToManagers(platform, `${head}ШПИ: <code>${shpi}</code>\n${trackingUrl}\n\n${docs}`).catch(() => {})
 }
 
 // ── Список для раздела EMS ───────────────────────────────────────────────────────
