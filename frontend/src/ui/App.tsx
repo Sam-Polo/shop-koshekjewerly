@@ -78,6 +78,7 @@ const STATUS_MODIFIER: Record<string, string> = {
   'В сборке': 'packing',
   'В пути': 'transit',
   'Отправлен': 'transit', // конечный статус для EMS — тот же момент пути, что «В пути»
+  'Ждёт в пункте выдачи': 'pickup',
   'Уже у вас': 'delivered',
   'Не вручен - возврат': 'returned',
 }
@@ -139,7 +140,7 @@ type OrderHistoryEntry = {
   deliveryMethod: string
   trackNumber: string | null
   trackUrl: string | null
-  /** Принят / В сборке / В пути / Уже у вас; пусто — статус ещё не проставлен */
+  /** Принят / В сборке / В пути / Ждёт в пункте выдачи / Уже у вас; пусто — статус ещё не проставлен */
   orderStatus: string
   items: Array<{ title: string; price: number; quantity: number; option?: string }>
 }

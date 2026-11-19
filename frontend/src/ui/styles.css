@@ -669,6 +669,8 @@ button, input, select, textarea { font-family: inherit; }
 .order-history__status { display: inline-block; margin: 0 0 14px; padding: 4px 12px; font-size: 13px; letter-spacing: 0.04em; color: var(--page-fg-muted); background: rgba(0, 0, 0, 0.05); }
 .order-history__status--packing { color: #8a6a1f; background: rgba(191, 146, 67, 0.14); }
 .order-history__status--transit { color: var(--fav-color); background: rgba(176, 30, 74, 0.10); }
+/* ждёт в ПВЗ: ход за покупателем — фирменный сиреневый, заметнее «в пути» */
+.order-history__status--pickup { color: #8e4a9c; background: rgba(212, 128, 224, 0.16); }
 .order-history__status--delivered { color: #4a6b28; background: rgba(94, 102, 35, 0.14); }
 /* возврат: приглушённый, без тревожного красного — покупатель и так знает, что не забрал */
 .order-history__status--returned { color: #7a5c52; background: rgba(122, 92, 82, 0.12); }

@@ -2071,10 +2071,13 @@ app.post('/api/cdek/webhook', express.json(), (req, res) => {
   // например если заказ оплачивался ещё до появления колонки order_status.
   // «Уже у вас» ставится ТОЛЬКО отсюда: это единственное подтверждение доставки
   // фактическими данными перевозчика, а не движением сделки руками менеджера.
+  // ACCEPTED_AT_PICK_UP_POINT — посылка доехала до ПВЗ и ждёт покупателя (постаматы
+  // при выборе пункта не предлагаем — cdek.ts берёт только type=PVZ).
   // NOT_DELIVERED — СДЭК не смог вручить: покупатель не забрал из ПВЗ за срок хранения,
   // отказался или не вышел на связь. Дальше посылка обычно едет обратно.
   const CDEK_STATUS_TO_ORDER_STATUS: Record<string, OrderCustomerStatus> = {
     RECEIVED_AT_SENDER_CITY: 'В пути',
+    ACCEPTED_AT_PICK_UP_POINT: 'Ждёт в пункте выдачи',
     DELIVERED: 'Уже у вас',
     NOT_DELIVERED: 'Не вручен - возврат',
   }
@@ -2546,7 +2549,7 @@ app.post('/api/admin/order-status', async (req, res) => {
     return res.status(400).json({ error: 'order_id_required' })
   }
   if (statusRank(status) < 0) {
-    return res.status(400).json({ error: 'unknown_status', allowed: ['Принят', 'В сборке', 'В пути', 'Отправлен', 'Уже у вас', 'Не вручен - возврат'] })
+    return res.status(400).json({ error: 'unknown_status', allowed: ['Принят', 'В сборке', 'В пути', 'Отправлен', 'Ждёт в пункте выдачи', 'Уже у вас', 'Не вручен - возврат'] })
   }
   const changed = await advanceOrderStatusInSheet(orderId, status)
   return res.json({ ok: true, orderId, status, changed })

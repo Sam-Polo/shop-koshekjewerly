@@ -153,6 +153,29 @@ describe('статусы заказа для ЛК', () => {
     expect(statusRank('Не вручен - возврат')).not.toBeGreaterThan(statusRank('Уже у вас'))
   })
 
+  it('«Ждёт в пункте выдачи» — между «В пути» и конечными метками', () => {
+    expect(statusRank('В пути')).toBeLessThan(statusRank('Ждёт в пункте выдачи'))
+    expect(statusRank('Ждёт в пункте выдачи')).toBeLessThan(statusRank('Уже у вас'))
+    expect(statusRank('Ждёт в пункте выдачи')).toBeLessThan(statusRank('Не вручен - возврат'))
+  })
+
+  it('опоздавший RECEIVED_AT_SENDER_CITY и этапы CRM не отматывают «Ждёт в пункте выдачи» назад', () => {
+    const current = 'Ждёт в пункте выдачи'
+    expect(statusRank('В пути')).toBeLessThan(statusRank(current))
+    expect(statusRank(customerStatusForStage(86462242)!)).toBeLessThan(statusRank(current)) // Отправлен
+  })
+
+  it('возвращающаяся посылка не становится снова «Ждёт в пункте выдачи»', () => {
+    // после невручения посылка едет назад через ПВЗ — повторный ACCEPTED_AT_PICK_UP_POINT
+    // не должен вернуть покупателю «ждёт вас»
+    expect(statusRank('Ждёт в пункте выдачи')).toBeLessThan(statusRank('Не вручен - возврат'))
+  })
+
+  it('метка ПВЗ не подменяется ни для EMS, ни для СДЭКа', () => {
+    expect(labelForDelivery('Ждёт в пункте выдачи', 'cdek')).toBe('Ждёт в пункте выдачи')
+    expect(labelForDelivery('Ждёт в пункте выдачи', 'ems')).toBe('Ждёт в пункте выдачи')
+  })
+
   it('EMS: «В пути» показывается как «Отправлен», остальные статусы не трогаются', () => {
     expect(labelForDelivery('В пути', 'ems')).toBe('Отправлен')
     expect(labelForDelivery('Принят', 'ems')).toBe('Принят')
