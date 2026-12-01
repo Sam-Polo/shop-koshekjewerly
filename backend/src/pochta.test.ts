@@ -80,6 +80,7 @@ describe('getCountries', () => {
       { id: 276, name: 'ГЕРМАНИЯ' },
       { id: 840, name: 'СОЕДИНЕННЫЕ ШТАТЫ' },
       { id: 1, name: '' }, // без имени — отфильтровывается
+      { id: 643, name: 'РОССИЙСКАЯ ФЕДЕРАЦИЯ' }, // страна отправления — отфильтровывается
     ],
   }
 
@@ -154,6 +155,12 @@ describe('calculateTariff', () => {
     vi.stubGlobal('fetch', mockFetch([{ ok: true, body: { 'total-rate': 50050, 'total-vat': 0 } }]))
     const cost = await pochta.calculateTariff(276)
     expect(cost).toBe(501) // 50050/100 = 500.5 → 501
+  })
+
+  it('returns 0 for Russia without asking Pochta (origin country, not an international direction)', async () => {
+    vi.stubGlobal('fetch', mockFetch([]))
+    expect(await pochta.calculateTariff(643)).toBe(0)
+    expect((fetch as any).mock.calls).toHaveLength(0)
   })
 
   it('sends mail-direct and mass', async () => {

@@ -127,6 +127,10 @@ export async function pochtaFetch(method: string, path: string, body?: unknown):
  * @param weight вес в граммах (по умолчанию фикс-вес посылки)
  */
 export async function calculateTariff(countryCode: number, weight = PKG_WEIGHT_G): Promise<number> {
+  // Россия — страна отправления, международного мелкого пакета «в Россию» нет: Почта
+  // отвечает 400 ILLEGAL_PAYMENT_METHOD, и выходил ложный алерт «международка лежит»
+  // (01.12.2026). 0 = направление недоступно → штатный 422 в ручке, без алерта.
+  if (countryCode === ORIGIN_COUNTRY_CODE) return 0
   const indexFrom = getIndexFrom()
   if (!indexFrom) throw new Error('POCHTA_INDEX_FROM not set')
 
@@ -218,7 +222,8 @@ export async function getCountries(): Promise<PochtaCountry[]> {
     const data = await resp.json() as any
     const list = Array.isArray(data?.country) ? data.country : []
     const mapped: PochtaCountry[] = list
-      .filter((x: any) => typeof x?.id === 'number' && x?.name)
+      // в справочнике есть и сама Россия — в списке международной доставки ей не место
+      .filter((x: any) => typeof x?.id === 'number' && x?.name && x.id !== ORIGIN_COUNTRY_CODE)
       .map((x: any) => ({ code: x.id as number, name: titleCaseCountry(String(x.name)) }))
       .sort((a: PochtaCountry, b: PochtaCountry) => a.name.localeCompare(b.name, 'ru'))
     if (!mapped.length) throw new Error('Pochta countries: пустой справочник')
